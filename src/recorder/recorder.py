@@ -47,7 +47,7 @@ def get_base_domain(url):
     except:
         return ""
 
-def get_file_path(url, output_dir):
+def get_file_path(url, output_dir, force_extension=None):
     """
     Generate sharded file path based on URL hash.
     Format: output_dir/ab/cd/md5hash.ext
@@ -60,12 +60,17 @@ def get_file_path(url, output_dir):
     shard1 = hash_hex[:2]
     shard2 = hash_hex[2:4]
 
-    # Determine extension (default .html if unknown/root)
-    parsed = urlparse(normalized)
-    path = parsed.path
-    root, ext = os.path.splitext(path)
-    if not ext or ext not in ALLOWED_EXTENSIONS:
-        ext = ".html"
+    # Determine extension
+    if force_extension:
+        ext = force_extension
+        if not ext.startswith("."):
+            ext = "." + ext
+    else:
+        parsed = urlparse(normalized)
+        path = parsed.path
+        root, ext = os.path.splitext(path)
+        if not ext or ext not in ALLOWED_EXTENSIONS:
+            ext = ".html"
 
     filename = f"{hash_hex}{ext}"
     relative_path = os.path.join(shard1, shard2, filename)
@@ -129,17 +134,70 @@ async def crawl_worker(id, queue, visited, url_map, context, base_domain, semaph
                 page = await context.new_page()
 
                 try:
-                    response = await page.goto(url, wait_until="domcontentloaded", timeout=30000)
-                    if not response:
+                    # Setup download handler
+                    download_future = asyncio.get_running_loop().create_future()
+                    def handle_download(download):
+                         if not download_future.done():
+                             download_future.set_result(download)
+                    page.on("download", handle_download)
+
+                    response = None
+                    try:
+                        response = await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                    except Exception as goto_error:
+                         # Catch download-triggered errors
+                         if "Download is starting" in str(goto_error) or "net::ERR_ABORTED" in str(goto_error):
+                             pass
+                         else:
+                             print(f"Worker {id}: Goto error {url}: {goto_error}")
+                             # Proceed to check if download happened anyway, or continue loop
+                             # If real error and no download, we continue loop
+                             pass
+
+                             # If real error and no download, we continue loop
+                             pass
+
+                    # Only wait for download if goto failed (likely due to download)
+                    if not download_future.done() and response is None:
+                        try:
+                            # Short wait to allow event to fire after navigation error
+                            await asyncio.wait_for(asyncio.shield(download_future), timeout=5.0)
+                        except asyncio.TimeoutError:
+                            pass
+
+                    if download_future.done():
+                         try:
+                            download = download_future.result()
+                            temp_path = await download.path()
+
+                            # Determine extension from download
+                            suggested_filename = download.suggested_filename
+                            ext = os.path.splitext(suggested_filename)[1] if suggested_filename else ".pdf"
+                            if not ext: ext = ".pdf"
+
+                            relative_path, absolute_path = get_file_path(url, OUTPUT_DIR, force_extension=ext)
+                            os.makedirs(os.path.dirname(absolute_path), exist_ok=True)
+
+                            with open(temp_path, "rb") as fsrc:
+                                content = fsrc.read()
+                            with open(absolute_path, "wb") as fdst:
+                                fdst.write(content)
+
+                            url_map[normalize_url(url)] = relative_path.replace("\\", "/")
+                            print(f"Worker {id}: ✅ Saved Downloaded File {url} ({len(content)} bytes)")
+                         except Exception as e:
+                            print(f"Worker {id}: Failed to save download {url}: {e}")
+
+                    elif not response:
                         print(f"Worker {id}: No response for {url}")
                     elif response.status >= 400:
                         print(f"Worker {id}: Error status {response.status} for {url}")
                     elif not is_allowed_content(response):
                          print(f"Worker {id}: Skipped content-type {response.headers.get('content-type')} for {url}")
                     else:
-                        # === SAVE CONTENT ===
+                        # === SAVE CONTENT (HTML) ===
                         # For HTML, we get computed content (SPA support)
-                        # For PDF, we get body buffer
+                        # For PDF that loaded inline (rare if goto worked?), we get body buffer
                         content_type = response.headers.get("content-type", "").lower()
 
                         relative_path, absolute_path = get_file_path(url, OUTPUT_DIR)
